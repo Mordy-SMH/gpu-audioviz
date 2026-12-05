@@ -16,7 +16,8 @@ bars react to the audio around it.
    (fast attack, slow decay).
 3. **Rendering**: every frame is drawn on the GPU with [wgpu](https://wgpu.rs)
    (DirectX 12 / Vulkan on Windows, Metal on macOS, Vulkan on Linux) in a single
-   full-screen fragment shader (`src/shader.wgsl`): background, anti-aliased
+   full-screen fragment shader (`src/shader.wgsl`): background (solid colour or
+   an image, cover-fitted, blurred and dimmed once up front), anti-aliased
    rounded bars with glow, circular "cover"-cropped image, and a ring outline.
    The circle pulses slightly with the bass.
 4. **YUV conversion**: a compute shader (`src/yuv.wgsl`) converts each frame to
@@ -46,6 +47,12 @@ cargo build --release
 .\target\release\audioviz.exe -i cover.jpg -a song.mp3 -o video.mp4
 ```
 
+With a background image (dimmed and blurred so the bars stand out):
+
+```sh
+audioviz -i cover.jpg -a song.mp3 -o video.mp4 --bg-image background.jpg --bg-blur 12 --bg-dim 0.5
+```
+
 Render a 10 second preview first:
 
 ```sh
@@ -63,7 +70,10 @@ audioviz -i cover.jpg -a song.mp3 -o preview.mp4 --duration 10
 | `--width` / `--height` | `1920` / `1080` | Resolution (width must be a multiple of 8, height even) |
 | `--bars` | `90` | Bars per side (mirrored left/right) |
 | `--no-mirror` | off | Bars sweep once around the circle instead of mirroring |
-| `--bg` | `#0b0b14` | Solid background colour |
+| `--bg` | `#0b0b14` | Solid background colour (used when there is no `--bg-image`) |
+| `--bg-image` | none | Background image, scaled and cropped to fill the frame |
+| `--bg-dim` | `0.35` | Darken the background image, 0 (none) to 1 (black) |
+| `--bg-blur` | `0` | Blur the background image by this many pixels |
 | `--color-low` / `--color-high` | `#00e5ff` / `#ff3df5` | Bar gradient, low to high frequency |
 | `--radius` | `0.22` | Circle radius, fraction of frame height |
 | `--bar-length` | `0.18` | Max bar length, fraction of frame height |

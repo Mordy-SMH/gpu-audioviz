@@ -37,9 +37,18 @@ struct Args {
     /// Do not mirror bars left/right (bars sweep once around the circle instead).
     #[arg(long)]
     no_mirror: bool,
-    /// Background colour, hex.
+    /// Background colour, hex. Used when no --bg-image is given.
     #[arg(long, default_value = "#0b0b14")]
     bg: String,
+    /// Background image, scaled and cropped to fill the frame.
+    #[arg(long)]
+    bg_image: Option<PathBuf>,
+    /// Darken the background image, 0 (none) to 1 (black), so the bars stand out.
+    #[arg(long, default_value_t = 0.35)]
+    bg_dim: f32,
+    /// Blur the background image by this many pixels (0 = sharp).
+    #[arg(long, default_value_t = 0.0)]
+    bg_blur: f32,
     /// Bar colour for low frequencies, hex.
     #[arg(long, default_value = "#00e5ff")]
     color_low: String,
@@ -122,7 +131,9 @@ fn main() -> Result<()> {
     };
     let img = img.to_rgba8();
 
-    let mut renderer = render::Renderer::new(args.width, args.height, args.bars, &img)?;
+    let background = load_background(&args)?;
+    let mut renderer =
+        render::Renderer::new(args.width, args.height, args.bars, &img, &background)?;
     let info = &renderer.adapter_info;
     eprintln!("GPU: {} ({:?})", info.name, info.backend);
 
@@ -209,6 +220,37 @@ fn main() -> Result<()> {
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+/// Builds the background texture: the --bg-image cover-fitted to the frame (then blurred
+/// and dimmed), or a single pixel of the --bg colour.
+fn load_background(args: &Args) -> Result<image::RgbaImage> {
+    let Some(path) = &args.bg_image else {
+        let c = parse_hex(&args.bg)?;
+        let px = [(c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, 255];
+        return Ok(image::RgbaImage::from_pixel(1, 1, image::Rgba(px)));
+    };
+    if !(0.0..=1.0).contains(&args.bg_dim) {
+        bail!("--bg-dim must be between 0 and 1");
+    }
+    let bg = image::open(path)
+        .with_context(|| format!("opening background image {}", path.display()))?;
+    // Scale to cover the whole frame, then centre-crop.
+    let mut bg = bg
+        .resize_to_fill(args.width, args.height, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    if args.bg_blur > 0.0 {
+        bg = image::imageops::fast_blur(&bg, args.bg_blur);
+    }
+    if args.bg_dim > 0.0 {
+        let k = 1.0 - args.bg_dim;
+        for p in bg.pixels_mut() {
+            for c in &mut p.0[..3] {
+                *c = (*c as f32 * k).round() as u8;
+            }
+        }
+    }
+    Ok(bg)
 }
 
 fn spawn_ffmpeg(args: &Args, duration: f64) -> Result<std::process::Child> {

@@ -1,4 +1,4 @@
-// Full-screen pass: solid background, radial frequency bars, circular cropped image.
+// Full-screen pass: background (image or solid colour), radial frequency bars, circular cropped image.
 
 struct Params {
     resolution: vec2<f32>,
@@ -25,6 +25,7 @@ struct Params {
 @group(0) @binding(1) var<storage, read> bars: array<f32>;
 @group(0) @binding(2) var img_tex: texture_2d<f32>;
 @group(0) @binding(3) var img_samp: sampler;
+@group(0) @binding(4) var bg_tex: texture_2d<f32>;
 
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
@@ -72,7 +73,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let r = length(p);
     let radius = params.radius * (1.0 + params.pulse * params.bass);
 
-    var col = params.bg_color.rgb;
+    // Background image (already scaled/cropped/dimmed on the CPU) or a 1x1 solid colour.
+    var col = textureSampleLevel(bg_tex, img_samp, frag.xy / params.resolution, 0.0).rgb;
 
     // ---- Radial bars ----
     var slot_count = i32(params.bar_count);
