@@ -19,6 +19,10 @@ struct Params {
     bar_gap: f32,
     ring_width: f32,
     glow: f32,
+    time: f32,
+    travel: f32,
+    particle_cell: f32,
+    particle_brightness: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -75,6 +79,11 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
     // Background image (already scaled/cropped/dimmed on the CPU) or a 1x1 solid colour.
     var col = textureSampleLevel(bg_tex, img_samp, frag.xy / params.resolution, 0.0).rgb;
+
+    // ---- Particles: drifting white specks behind the visualizer ----
+    if (params.particle_cell > 0.0) {
+        col = col + vec3<f32>(particles(frag.xy));
+    }
 
     // ---- Radial bars ----
     var slot_count = i32(params.bar_count);
@@ -135,6 +144,43 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     col = mix(col, ring_col, ring_a * step(0.0, params.ring_width - 0.01));
 
     return vec4<f32>(col, 1.0);
+}
+
+fn hash2(p: vec2<f32>) -> vec2<f32> {
+    // Cheap 2D -> 2D hash (Dave Hoskins style).
+    var p3 = fract(vec3<f32>(p.xyx) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    p3 = p3 + dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+// Procedural specks: three parallax layers, each a grid with at most one speck per cell.
+// Specks drift upward with a gentle sway; `travel` advances faster on bass, and specks
+// brighten with the bass level.
+fn particles(frag: vec2<f32>) -> f32 {
+    let cell = params.particle_cell;
+    var total = 0.0;
+    for (var l = 0; l < 3; l = l + 1) {
+        let lf = f32(l);
+        let speed = 0.55 + 0.45 * lf;      // far layers drift slower
+        let size = 0.7 + 0.45 * lf;        // ...and are smaller
+        let sway = vec2<f32>(sin(params.time * 0.23 + lf * 2.1) * 30.0, 0.0);
+        let q = frag + sway + vec2<f32>(lf * 517.3, params.travel * speed + lf * 911.7);
+        let id = floor(q / cell);
+        let local = q - id * cell;
+        let h = hash2(id + vec2<f32>(lf * 37.0, lf * 91.0));
+        let h2 = hash2(id.yx + vec2<f32>(13.7 + lf, 71.3));
+        if (h2.x < 0.25) { continue; } // leave some cells empty so it doesn't look like a grid
+        let inset = 8.0;
+        let pos = vec2<f32>(inset) + h * (cell - 2.0 * inset);
+        let d = length(local - pos);
+        let r = mix(0.6, 1.7, h2.y) * size;
+        let core = clamp(r + 0.5 - d, 0.0, 1.0);
+        let halo = exp(-d / (r * 2.2)) * 0.35;
+        let twinkle = 0.55 + 0.45 * sin(params.time * (0.8 + 2.5 * h.x) + h.y * 6.283);
+        let depth = 0.45 + 0.3 * lf;
+        total = total + (core + halo) * twinkle * depth;
+    }
+    return total * params.particle_brightness * (1.0 + 1.4 * params.bass);
 }
 
 fn step_outside(r: f32, radius: f32) -> f32 {

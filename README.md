@@ -53,6 +53,12 @@ With a background image (dimmed and blurred so the bars stand out):
 audioviz -i cover.jpg -a song.mp3 -o video.mp4 --bg-image background.jpg --bg-blur 12 --bg-dim 0.5
 ```
 
+With floating particles:
+
+```sh
+audioviz -i cover.jpg -a song.mp3 -o video.mp4 --particles 250
+```
+
 Render a 10 second preview first:
 
 ```sh
@@ -79,6 +85,9 @@ audioviz -i cover.jpg -a song.mp3 -o preview.mp4 --duration 10
 | `--bar-length` | `0.18` | Max bar length, fraction of frame height |
 | `--pulse` | `0.06` | How much the circle pulses with the bass (0 = off) |
 | `--glow` | `0.8` | Glow strength around bars (0 = off) |
+| `--particles` | `0` (off) | Number of drifting white specks, e.g. `250`. They drift up, twinkle, and speed up and brighten with the bass |
+| `--particle-speed` | `1.0` | Particle drift speed multiplier |
+| `--particle-brightness` | `1.0` | Particle brightness multiplier |
 | `--encoder` | `libx264` | ffmpeg encoder. Use `h264_nvenc` (NVIDIA), `h264_amf` (AMD) or `h264_qsv` (Intel) for GPU encoding |
 | `--preset` | `veryfast` (x264), `p4` (NVENC) | Encoder speed preset. x264: `ultrafast` ... `medium` ... `veryslow`. NVENC: `p1` (fastest) to `p7` (best) |
 | `--quality` | `18` | CRF / CQ value, lower is better quality |

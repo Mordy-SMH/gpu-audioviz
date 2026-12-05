@@ -22,6 +22,13 @@ pub struct Params {
     pub bar_gap: f32,
     pub ring_width: f32,
     pub glow: f32,
+    /// Seconds since start (twinkle, sway).
+    pub time: f32,
+    /// Accumulated particle drift distance in pixels (speeds up with bass).
+    pub travel: f32,
+    /// Particle grid cell size in pixels; 0 disables particles.
+    pub particle_cell: f32,
+    pub particle_brightness: f32,
 }
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;

@@ -67,6 +67,15 @@ struct Args {
     /// Glow strength around bars (0 disables).
     #[arg(long, default_value_t = 0.8)]
     glow: f32,
+    /// Number of drifting white specks (0 = off). Try 150-400.
+    #[arg(long, default_value_t = 0)]
+    particles: u32,
+    /// Particle drift speed multiplier.
+    #[arg(long, default_value_t = 1.0)]
+    particle_speed: f32,
+    /// Particle brightness multiplier.
+    #[arg(long, default_value_t = 1.0)]
+    particle_brightness: f32,
     /// ffmpeg video encoder, e.g. libx264, h264_nvenc, h264_amf, h264_qsv.
     #[arg(long, default_value = "libx264")]
     encoder: String,
@@ -169,6 +178,10 @@ fn main() -> Result<()> {
         bar_gap: 0.012 * h,
         ring_width: 0.004 * h,
         glow: args.glow,
+        time: 0.0,
+        travel: 0.0,
+        particle_cell: particle_cell(args.particles, args.width, args.height),
+        particle_brightness: args.particle_brightness,
     };
 
     // 4096-point FFT at 44.1/48 kHz gives ~11 Hz resolution, enough for log bands from 35 Hz.
@@ -201,6 +214,9 @@ fn main() -> Result<()> {
         let t = f as f64 / args.fps as f64;
         let spec = analyzer.frame(&audio, t, args.fps as f32);
         params.bass = spec.bass;
+        params.time = t as f32;
+        // Base drift of ~30 px/s, up to 5x faster on heavy bass.
+        params.travel += 30.0 * args.particle_speed * (1.0 + 4.0 * spec.bass) / args.fps as f32;
         renderer.render(&params, spec.bars, &mut sink)?;
     }
     renderer.finish(&mut sink)?;
@@ -220,6 +236,16 @@ fn main() -> Result<()> {
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+/// Grid cell size that gives roughly `count` specks across the frame (3 layers, ~75% of
+/// cells filled). Clamped so specks never get crowded. 0 means particles are off.
+fn particle_cell(count: u32, width: u32, height: u32) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let cells_per_layer = (count as f32 / (3.0 * 0.75)).max(1.0);
+    ((width * height) as f32 / cells_per_layer).sqrt().max(28.0)
 }
 
 /// Builds the background texture: the --bg-image cover-fitted to the frame (then blurred
