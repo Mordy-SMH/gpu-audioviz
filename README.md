@@ -19,9 +19,13 @@ bars react to the audio around it.
    full-screen fragment shader (`src/shader.wgsl`): background, anti-aliased
    rounded bars with glow, circular "cover"-cropped image, and a ring outline.
    The circle pulses slightly with the bass.
-4. **Encoding**: frames are read back from the GPU (triple-buffered, so the GPU
-   keeps rendering while frames are copied out) and piped as raw RGBA into
-   `ffmpeg`, which encodes H.264 and muxes in the original audio.
+4. **YUV conversion**: a compute shader (`src/yuv.wgsl`) converts each frame to
+   YUV 4:2:0 (BT.709) on the GPU, so only 1.5 bytes/pixel are read back
+   (3.1 MB per 1080p frame instead of 8.3 MB of RGBA) and ffmpeg doesn't have
+   to convert colours on the CPU.
+5. **Encoding**: frames are read back from the GPU (triple-buffered, so the GPU
+   keeps rendering while frames are copied out), handed to a writer thread, and
+   piped into `ffmpeg`, which encodes H.264 and muxes in the original audio.
 
 ## Requirements
 
@@ -56,7 +60,7 @@ audioviz -i cover.jpg -a song.mp3 -o preview.mp4 --duration 10
 | `-a, --audio` | required | Audio file |
 | `-o, --output` | `output.mp4` | Output video |
 | `--fps` | `30` | Frame rate |
-| `--width` / `--height` | `1920` / `1080` | Resolution |
+| `--width` / `--height` | `1920` / `1080` | Resolution (width must be a multiple of 8, height even) |
 | `--bars` | `90` | Bars per side (mirrored left/right) |
 | `--no-mirror` | off | Bars sweep once around the circle instead of mirroring |
 | `--bg` | `#0b0b14` | Solid background colour |
@@ -66,14 +70,20 @@ audioviz -i cover.jpg -a song.mp3 -o preview.mp4 --duration 10
 | `--pulse` | `0.06` | How much the circle pulses with the bass (0 = off) |
 | `--glow` | `0.8` | Glow strength around bars (0 = off) |
 | `--encoder` | `libx264` | ffmpeg encoder. Use `h264_nvenc` (NVIDIA), `h264_amf` (AMD) or `h264_qsv` (Intel) for GPU encoding |
+| `--preset` | `veryfast` (x264), `p4` (NVENC) | Encoder speed preset. x264: `ultrafast` ... `medium` ... `veryslow`. NVENC: `p1` (fastest) to `p7` (best) |
 | `--quality` | `18` | CRF / CQ value, lower is better quality |
 | `--duration` | full track | Only render the first N seconds |
 
 ### Speed tips
 
-On a real GPU the rendering itself is very fast; the bottleneck is usually the
-encoder. `--encoder h264_nvenc` (NVIDIA) or `h264_amf` (AMD) moves encoding to
-the GPU as well and typically renders several times faster than realtime.
+On a real GPU the rendering itself takes well under a millisecond per frame;
+the bottleneck is the video encoder. In rough order of impact:
+
+1. `--encoder h264_nvenc` (NVIDIA), `h264_amf` (AMD) or `h264_qsv` (Intel)
+   moves encoding to the GPU as well and is usually many times faster than x264.
+2. With x264, `--preset ultrafast` is about 1.6x faster than the default
+   `veryfast` (and `veryfast` is about 2x faster than `medium`), at the cost of
+   larger files for the same quality.
 
 To force a graphics backend, set `WGPU_BACKEND=dx12` (or `vulkan`, `metal`, `gl`).
 
@@ -84,4 +94,5 @@ src/main.rs      CLI, frame loop, ffmpeg process
 src/audio.rs     decoding + FFT analysis
 src/render.rs    wgpu setup, offscreen render target, GPU readback
 src/shader.wgsl  the visualizer itself
+src/yuv.wgsl     RGBA -> YUV 4:2:0 compute shader
 ```

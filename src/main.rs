@@ -8,6 +8,8 @@ use clap::Parser;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Instant;
 
 #[derive(Parser, Debug)]
@@ -59,6 +61,10 @@ struct Args {
     /// ffmpeg video encoder, e.g. libx264, h264_nvenc, h264_amf, h264_qsv.
     #[arg(long, default_value = "libx264")]
     encoder: String,
+    /// Encoder speed preset. libx264/libx265: ultrafast, superfast, veryfast, faster, fast,
+    /// medium, slow... NVENC: p1 (fastest) .. p7 (best). Defaults: veryfast (x264), p4 (NVENC).
+    #[arg(long)]
+    preset: Option<String>,
     /// Quality: CRF for libx264 / CQ for hardware encoders (lower = better).
     #[arg(long, default_value_t = 18)]
     quality: u32,
@@ -86,8 +92,8 @@ fn parse_hex(s: &str) -> Result<[f32; 4]> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    if args.width % 2 != 0 || args.height % 2 != 0 {
-        bail!("width and height must be even (required by yuv420p)");
+    if args.width % 8 != 0 || args.height % 2 != 0 {
+        bail!("width must be a multiple of 8 and height must be even (GPU YUV 4:2:0 conversion)");
     }
     if args.bars == 0 || args.fps == 0 {
         bail!("--bars and --fps must be greater than 0");
@@ -123,6 +129,19 @@ fn main() -> Result<()> {
     let mut ffmpeg = spawn_ffmpeg(&args, duration)?;
     let mut stdin = ffmpeg.stdin.take().ok_or_else(|| anyhow!("no ffmpeg stdin"))?;
 
+    // Writer thread: pipe writes block while ffmpeg encodes, so do them off the render
+    // thread. Frame buffers are recycled through `free_rx` to avoid per-frame allocations.
+    const QUEUE: usize = 4;
+    let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
+    let (free_tx, free_rx) = mpsc::channel::<Vec<u8>>();
+    let writer = thread::spawn(move || -> Result<()> {
+        for frame in frame_rx {
+            stdin.write_all(&frame).context("writing to ffmpeg (did it exit early?)")?;
+            let _ = free_tx.send(frame);
+        }
+        Ok(()) // dropping stdin closes the pipe so ffmpeg can finish
+    });
+
     let h = args.height as f32;
     let mut params = render::Params {
         resolution: [args.width as f32, h],
@@ -148,7 +167,12 @@ fn main() -> Result<()> {
     let mut written = 0u64;
     let started = Instant::now();
     let mut sink = |frame: &[u8]| -> Result<()> {
-        stdin.write_all(frame).context("writing to ffmpeg (did it exit early?)")?;
+        let mut buf = free_rx.try_recv().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(frame);
+        if frame_tx.send(buf).is_err() {
+            bail!("ffmpeg writer stopped early");
+        }
         written += 1;
         if written % (args.fps as u64 * 2) == 0 || written == total_frames {
             let el = started.elapsed().as_secs_f64();
@@ -170,13 +194,15 @@ fn main() -> Result<()> {
     }
     renderer.finish(&mut sink)?;
     drop(sink);
-    drop(stdin);
+    drop(frame_tx);
+    let write_result = writer.join().map_err(|_| anyhow!("writer thread panicked"))?;
     eprintln!();
 
     let status = ffmpeg.wait()?;
     if !status.success() {
         bail!("ffmpeg exited with {status}");
     }
+    write_result?;
     eprintln!(
         "Done: {} in {:.1}s",
         args.output.display(),
@@ -189,7 +215,10 @@ fn spawn_ffmpeg(args: &Args, duration: f64) -> Result<std::process::Child> {
     let mut cmd = Command::new(&args.ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
         // Video: raw RGBA frames from stdin.
-        .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
+        // Frames arrive already converted to YUV 4:2:0 (BT.709, limited range) by the GPU.
+        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p"])
+        .args(["-color_range", "tv", "-colorspace", "bt709"])
+        .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
         .args(["-s", &format!("{}x{}", args.width, args.height)])
         .args(["-r", &args.fps.to_string(), "-i", "-"])
         // Audio: original file.
@@ -200,12 +229,17 @@ fn spawn_ffmpeg(args: &Args, duration: f64) -> Result<std::process::Child> {
     let q = args.quality.to_string();
     match args.encoder.as_str() {
         "libx264" | "libx265" => {
-            cmd.args(["-preset", "medium", "-crf", &q]);
+            let preset = args.preset.as_deref().unwrap_or("veryfast");
+            cmd.args(["-preset", preset, "-crf", &q]);
         }
         e if e.contains("nvenc") => {
-            cmd.args(["-preset", "p5", "-rc", "vbr", "-cq", &q, "-b:v", "0"]);
+            let preset = args.preset.as_deref().unwrap_or("p4");
+            cmd.args(["-preset", preset, "-rc", "vbr", "-cq", &q, "-b:v", "0"]);
         }
         e if e.contains("qsv") => {
+            if let Some(p) = &args.preset {
+                cmd.args(["-preset", p]);
+            }
             cmd.args(["-global_quality", &q]);
         }
         e if e.contains("amf") => {
@@ -213,6 +247,9 @@ fn spawn_ffmpeg(args: &Args, duration: f64) -> Result<std::process::Child> {
         }
         _ => {}
     }
+    // Tag the output so players use the same BT.709 matrix the GPU converted with.
+    cmd.args(["-color_range", "tv", "-colorspace", "bt709"])
+        .args(["-color_primaries", "bt709", "-color_trc", "bt709"]);
     cmd.args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"])
         .args(["-t", &format!("{duration:.3}")])
         .args(["-movflags", "+faststart"])

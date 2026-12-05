@@ -1,4 +1,5 @@
-//! Offscreen wgpu renderer: draws one frame per call and reads the pixels back.
+//! Offscreen wgpu renderer: draws one frame per call, converts it to YUV 4:2:0 on
+//! the GPU, and reads the planes back (1.5 bytes/pixel).
 
 use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
@@ -39,11 +40,13 @@ pub struct Renderer {
     bind_group: wgpu::BindGroup,
     params_buf: wgpu::Buffer,
     bars_buf: wgpu::Buffer,
-    target: wgpu::Texture,
     target_view: wgpu::TextureView,
+    yuv_pipeline: wgpu::ComputePipeline,
+    yuv_bind_group: wgpu::BindGroup,
+    yuv_buf: wgpu::Buffer,
+    frame_bytes: u64,
     width: u32,
     height: u32,
-    padded_row: u32,
     slots: Vec<Slot>,
     next_slot: usize,
     pub adapter_info: wgpu::AdapterInfo,
@@ -212,19 +215,54 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
         let target_view = target.create_view(&Default::default());
 
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_row = (width * 4).div_ceil(align) * align;
+        // ---- RGBA -> YUV420 compute pass ----
+        let frame_bytes = (width as u64 * height as u64 * 3) / 2;
+        let yuv_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("yuv"),
+            size: frame_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let dims_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dims"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&dims_buf, 0, bytemuck::cast_slice(&[width, height, 0u32, 0u32]));
+        let yuv_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("yuv"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("yuv.wgsl").into()),
+        });
+        let yuv_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("yuv"),
+            layout: None,
+            module: &yuv_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let yuv_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("yuv"),
+            layout: &yuv_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&target_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: yuv_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: dims_buf.as_entire_binding() },
+            ],
+        });
+
         let slots = (0..IN_FLIGHT)
             .map(|i| Slot {
                 buffer: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(&format!("readback{i}")),
-                    size: (padded_row * height) as u64,
+                    size: frame_bytes,
                     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
@@ -239,11 +277,13 @@ impl Renderer {
             bind_group,
             params_buf,
             bars_buf,
-            target,
             target_view,
+            yuv_pipeline,
+            yuv_bind_group,
+            yuv_buf,
+            frame_bytes,
             width,
             height,
-            padded_row,
             slots,
             next_slot: 0,
             adapter_info,
@@ -285,23 +325,13 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         let slot = &mut self.slots[idx];
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.target,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &slot.buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.padded_row),
-                    rows_per_image: Some(self.height),
-                },
-            },
-            wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
-        );
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.yuv_pipeline);
+            pass.set_bind_group(0, &self.yuv_bind_group, &[]);
+            pass.dispatch_workgroups((self.width / 4).div_ceil(16), self.height.div_ceil(16), 1);
+        }
+        enc.copy_buffer_to_buffer(&self.yuv_buf, 0, &slot.buffer, 0, self.frame_bytes);
         self.queue.submit([enc.finish()]);
 
         let (tx, rx) = mpsc::channel();
@@ -344,16 +374,7 @@ impl Renderer {
                 .slice(..)
                 .get_mapped_range()
                 .map_err(|e| anyhow!("map range failed: {e:?}"))?;
-            let row = (self.width * 4) as usize;
-            if self.padded_row as usize == row {
-                sink(&data)?;
-            } else {
-                let mut tight = Vec::with_capacity(row * self.height as usize);
-                for chunk in data.chunks(self.padded_row as usize) {
-                    tight.extend_from_slice(&chunk[..row]);
-                }
-                sink(&tight)?;
-            }
+            sink(&data)?;
         }
         buffer.unmap();
         Ok(())
