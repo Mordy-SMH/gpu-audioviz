@@ -1,0 +1,225 @@
+//! gpu-audioviz: render an audio visualizer video around a circular cropped image.
+
+mod audio;
+mod render;
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::Parser;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+#[derive(Parser, Debug)]
+#[command(version, about = "GPU-accelerated audio visualizer video generator")]
+struct Args {
+    /// Cover image (png, jpg, webp, ...). Cropped to a circle in the center.
+    #[arg(short, long)]
+    image: PathBuf,
+    /// Audio file (mp3, wav, flac, ogg, m4a, ...).
+    #[arg(short, long)]
+    audio: PathBuf,
+    /// Output video file.
+    #[arg(short, long, default_value = "output.mp4")]
+    output: PathBuf,
+    /// Frames per second.
+    #[arg(long, default_value_t = 30)]
+    fps: u32,
+    #[arg(long, default_value_t = 1920)]
+    width: u32,
+    #[arg(long, default_value_t = 1080)]
+    height: u32,
+    /// Number of frequency bars (per side when mirrored).
+    #[arg(long, default_value_t = 90)]
+    bars: usize,
+    /// Do not mirror bars left/right (bars sweep once around the circle instead).
+    #[arg(long)]
+    no_mirror: bool,
+    /// Background colour, hex.
+    #[arg(long, default_value = "#0b0b14")]
+    bg: String,
+    /// Bar colour for low frequencies, hex.
+    #[arg(long, default_value = "#00e5ff")]
+    color_low: String,
+    /// Bar colour for high frequencies, hex.
+    #[arg(long, default_value = "#ff3df5")]
+    color_high: String,
+    /// Image circle radius as a fraction of the frame height.
+    #[arg(long, default_value_t = 0.22)]
+    radius: f32,
+    /// Max bar length as a fraction of the frame height.
+    #[arg(long, default_value_t = 0.18)]
+    bar_length: f32,
+    /// How much the circle pulses with the bass (0 disables).
+    #[arg(long, default_value_t = 0.06)]
+    pulse: f32,
+    /// Glow strength around bars (0 disables).
+    #[arg(long, default_value_t = 0.8)]
+    glow: f32,
+    /// ffmpeg video encoder, e.g. libx264, h264_nvenc, h264_amf, h264_qsv.
+    #[arg(long, default_value = "libx264")]
+    encoder: String,
+    /// Quality: CRF for libx264 / CQ for hardware encoders (lower = better).
+    #[arg(long, default_value_t = 18)]
+    quality: u32,
+    /// Path to the ffmpeg binary.
+    #[arg(long, default_value = "ffmpeg")]
+    ffmpeg: String,
+    /// Only render the first N seconds (handy for previews).
+    #[arg(long)]
+    duration: Option<f64>,
+}
+
+fn parse_hex(s: &str) -> Result<[f32; 4]> {
+    let h = s.trim_start_matches('#');
+    if h.len() != 6 {
+        bail!("colour '{s}' must look like #rrggbb");
+    }
+    let v = u32::from_str_radix(h, 16).with_context(|| format!("bad colour '{s}'"))?;
+    Ok([
+        ((v >> 16) & 0xff) as f32 / 255.0,
+        ((v >> 8) & 0xff) as f32 / 255.0,
+        (v & 0xff) as f32 / 255.0,
+        1.0,
+    ])
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    if args.width % 2 != 0 || args.height % 2 != 0 {
+        bail!("width and height must be even (required by yuv420p)");
+    }
+    if args.bars == 0 || args.fps == 0 {
+        bail!("--bars and --fps must be greater than 0");
+    }
+
+    eprintln!("Decoding audio {}", args.audio.display());
+    let audio = audio::decode(&args.audio)?;
+    let mut duration = audio.duration_secs();
+    if let Some(d) = args.duration {
+        duration = duration.min(d);
+    }
+    let total_frames = (duration * args.fps as f64).ceil() as u64;
+    eprintln!(
+        "  {:.1}s at {} Hz -> {} frames at {} fps",
+        duration, audio.sample_rate, total_frames, args.fps
+    );
+
+    let img = image::open(&args.image)
+        .with_context(|| format!("opening image {}", args.image.display()))?;
+    // Downscale huge images: the circle is at most ~500px across at 1080p.
+    let max_dim = (args.height as f32 * args.radius * 2.0 * 2.0).max(256.0) as u32;
+    let img = if img.width().max(img.height()) > max_dim {
+        img.resize(max_dim, max_dim, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let img = img.to_rgba8();
+
+    let mut renderer = render::Renderer::new(args.width, args.height, args.bars, &img)?;
+    let info = &renderer.adapter_info;
+    eprintln!("GPU: {} ({:?})", info.name, info.backend);
+
+    let mut ffmpeg = spawn_ffmpeg(&args, duration)?;
+    let mut stdin = ffmpeg.stdin.take().ok_or_else(|| anyhow!("no ffmpeg stdin"))?;
+
+    let h = args.height as f32;
+    let mut params = render::Params {
+        resolution: [args.width as f32, h],
+        radius: args.radius * h,
+        bar_length: args.bar_length * h,
+        bg_color: parse_hex(&args.bg)?,
+        color_a: parse_hex(&args.color_low)?,
+        color_b: parse_hex(&args.color_high)?,
+        bar_count: args.bars as u32,
+        mirror: (!args.no_mirror) as u32,
+        bass: 0.0,
+        pulse: args.pulse,
+        image_aspect: img.width() as f32 / img.height() as f32,
+        bar_gap: 0.012 * h,
+        ring_width: 0.004 * h,
+        glow: args.glow,
+    };
+
+    // 4096-point FFT at 44.1/48 kHz gives ~11 Hz resolution, enough for log bands from 35 Hz.
+    let fft_size = if audio.sample_rate > 50_000 { 8192 } else { 4096 };
+    let mut analyzer = audio::Analyzer::new(audio.sample_rate, args.bars, fft_size);
+
+    let mut written = 0u64;
+    let started = Instant::now();
+    let mut sink = |frame: &[u8]| -> Result<()> {
+        stdin.write_all(frame).context("writing to ffmpeg (did it exit early?)")?;
+        written += 1;
+        if written % (args.fps as u64 * 2) == 0 || written == total_frames {
+            let el = started.elapsed().as_secs_f64();
+            let rate = written as f64 / el.max(1e-6);
+            eprint!(
+                "\r  frame {written}/{total_frames}  {:.1} fps  ({:.1}x realtime)   ",
+                rate,
+                rate / args.fps as f64
+            );
+        }
+        Ok(())
+    };
+
+    for f in 0..total_frames {
+        let t = f as f64 / args.fps as f64;
+        let spec = analyzer.frame(&audio, t, args.fps as f32);
+        params.bass = spec.bass;
+        renderer.render(&params, spec.bars, &mut sink)?;
+    }
+    renderer.finish(&mut sink)?;
+    drop(sink);
+    drop(stdin);
+    eprintln!();
+
+    let status = ffmpeg.wait()?;
+    if !status.success() {
+        bail!("ffmpeg exited with {status}");
+    }
+    eprintln!(
+        "Done: {} in {:.1}s",
+        args.output.display(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn spawn_ffmpeg(args: &Args, duration: f64) -> Result<std::process::Child> {
+    let mut cmd = Command::new(&args.ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
+        // Video: raw RGBA frames from stdin.
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
+        .args(["-s", &format!("{}x{}", args.width, args.height)])
+        .args(["-r", &args.fps.to_string(), "-i", "-"])
+        // Audio: original file.
+        .arg("-i")
+        .arg(&args.audio)
+        .args(["-map", "0:v:0", "-map", "1:a:0"])
+        .args(["-c:v", &args.encoder]);
+    let q = args.quality.to_string();
+    match args.encoder.as_str() {
+        "libx264" | "libx265" => {
+            cmd.args(["-preset", "medium", "-crf", &q]);
+        }
+        e if e.contains("nvenc") => {
+            cmd.args(["-preset", "p5", "-rc", "vbr", "-cq", &q, "-b:v", "0"]);
+        }
+        e if e.contains("qsv") => {
+            cmd.args(["-global_quality", &q]);
+        }
+        e if e.contains("amf") => {
+            cmd.args(["-rc", "cqp", "-qp_i", &q, "-qp_p", &q]);
+        }
+        _ => {}
+    }
+    cmd.args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"])
+        .args(["-t", &format!("{duration:.3}")])
+        .args(["-movflags", "+faststart"])
+        .arg(&args.output)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    cmd.spawn()
+        .with_context(|| format!("could not start '{}'. Is ffmpeg installed and on PATH?", args.ffmpeg))
+}

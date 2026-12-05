@@ -1,0 +1,14 @@
+[package]
+name = "audioviz"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
+image = "0.25.10"
+pollster = "1.0.3"
+rustfft = "6.4.1"
+symphonia = { version = "0.5", features = ["all"] }
+wgpu = "31.0.1"
